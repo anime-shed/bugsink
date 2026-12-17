@@ -21,6 +21,12 @@ class Workers:
             self.d[task_id] = worker_thread
             worker_thread.start()
 
+    def submit(self, task_id, executor, fn, *args, **kwargs):
+        with self.lock:
+            future = executor.submit(fn, *args, **kwargs)
+            self.d[task_id] = future
+            return future
+
     def stopped(self, task_id):
         with self.lock:
             del self.d[task_id]

@@ -1,4 +1,5 @@
 import logging
+import os
 from urllib.parse import urlparse, unquote
 
 
@@ -63,6 +64,8 @@ def parse_database_url(url):
     def _unquote(value):
         return unquote(value) if value is not None else None
 
+    conn_max_age = int(os.getenv("DB_CONN_MAX_AGE", 300))
+
     if parsed.scheme == "mysql":
         return {
             "ENGINE": "django.db.backends.mysql",
@@ -71,6 +74,8 @@ def parse_database_url(url):
             "PASSWORD": _unquote(parsed.password),
             "HOST": parsed.hostname,
             "PORT": parsed.port or "3306",
+            "CONN_MAX_AGE": conn_max_age,
+            "CONN_HEALTH_CHECKS": True,
         }
     elif parsed.scheme in ["postgres", "postgresql"]:
         return {
@@ -80,6 +85,8 @@ def parse_database_url(url):
             "PASSWORD": _unquote(parsed.password),
             "HOST": parsed.hostname,
             "PORT": parsed.port or "5432",
+            "CONN_MAX_AGE": conn_max_age,
+            "CONN_HEALTH_CHECKS": True,
         }
     else:
         raise ValueError("For DATABASE_URL, only mysql and postgres are supported, not '%s'" % parsed.scheme)

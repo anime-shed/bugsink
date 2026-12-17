@@ -1,3 +1,4 @@
+import concurrent.futures
 import contextlib
 import os
 import glob
@@ -18,7 +19,7 @@ from django.utils._os import safe_join
 
 from sentry_sdk_extensions import capture_or_log_exception
 from performance.context_managers import time_to_logger
-from bugsink.transaction import durable_atomic, get_stat
+from bugsink.transaction import durable_atomic, get_stat, reset_stats
 from bsmain.utils import b108_makedirs
 
 from . import registry
@@ -117,6 +118,7 @@ class Foreman:
         # Counts the number of available worker threads. When this is 0, create_workers will first wait until a worker
         # stops. (the value of this semaphore is implicitly NUM_WORKERS - active_workers)
         self.worker_semaphore = threading.Semaphore(self.settings.NUM_WORKERS)
+        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.settings.NUM_WORKERS)
 
     def check_pid_file(self, pid):
         if self.settings.PID_FILE is None:
@@ -193,8 +195,14 @@ class Foreman:
         logger.info('Starting %s for "%s" with %s, %s', short_id(task_id), task_name, args, kwargs)
 
         def non_failing_function(*inner_args, **inner_kwargs):
+            threading.current_thread().name = f"{short_id(task_id)}"
+            reset_stats()
             t0 = time.time()
+            errored = False
             try:
+                for connection in connections.all():
+                    if connection.vendor != "sqlite":
+                        connection.close_if_unusable_or_obsolete()
                 with run_task_context(inner_args, inner_kwargs):
                     function(*inner_args, **inner_kwargs)
 
@@ -208,12 +216,9 @@ class Foreman:
             else:
                 errored = False
             finally:
-                # equivalent to the below, but slightly more general (and thus more future-proof). In both cases nothing
-                # happens with already-closed/never opened connections):
-                # self.connection_close()
-                # self.connection_close(using="snappea")  # for tasks delaying other tasks (not used currently)
                 for connection in connections.all():
-                    connection.close()
+                    if connection.vendor == "sqlite" or errored:
+                        connection.close()
 
                 runtime = time.time() - t0
                 logger.info('Worker done for "%s" in %.3fs', task_name, runtime)
@@ -222,16 +227,7 @@ class Foreman:
                 self.workers.stopped(task_id)
                 self.worker_semaphore.release()
 
-        worker_thread = threading.Thread(
-            target=non_failing_function, args=args, kwargs=kwargs, name=f"{short_id(task_id)}")
-
-        # killing threads seems to be 'hard'(https://stackoverflow.com/questions/323972/is-there-any-way-to-kill-a-thre)
-        # we can, however, set deamon=True which will ensure that an exit of the main thread is the end of the program
-        # (we have implemented manual waiting for GRACEFUL_TIMEOUT separately).
-        worker_thread.daemon = True
-
-        self.workers.start(task_id, worker_thread)
-        return worker_thread
+        return self.workers.submit(task_id, self.executor, non_failing_function, *args, **kwargs)
 
     def handle_signal(self, sig, frame):
         # We set a flag and release a semaphore. The advantage is that we don't have to think about e.g. handle_signal()
@@ -411,12 +407,13 @@ class Foreman:
 
         # Loop over all tasks, waiting for them to finish. If they don't finish in time (GRACEFUL_TIMEOUT), we'll kill
         # them with a system-exit.
-        for task_id, worker_thread in self.workers.list():
-            if worker_thread.is_alive():
+        for task_id, future in self.workers.list():
+            if not future.done():
                 time_left = self.stop_deadline - time.time()
                 if time_left > 0:
-                    worker_thread.join(time_left)
-                    if worker_thread.is_alive():
+                    try:
+                        future.result(timeout=time_left)
+                    except concurrent.futures.TimeoutError:
                         logger.info(
                             "Stopping: %s did not die in %.1fs, proceeding to kill",
                             short_id(task_id), self.settings.GRACEFUL_TIMEOUT)
@@ -426,6 +423,8 @@ class Foreman:
                     logger.info(
                         "Stopping: %s did not die in %.1fs, proceeding to kill",
                         short_id(task_id), self.settings.GRACEFUL_TIMEOUT)
+
+        self.executor.shutdown(wait=False)
 
         if self.settings.PID_FILE is not None:
             logger.info("Stopping: removing PID file %s", self.settings.PID_FILE)

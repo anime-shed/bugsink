@@ -225,7 +225,11 @@ def count_installation_periods_and_act_on_it(installation, now):
         installation.quota_exceeded_until = until  # note: never reset to None, but the `now <` will still just work
         installation.quota_exceeded_reason = json.dumps(threshold_info)
         installation.next_quota_check = digested_event_count + check_again_after
-        installation.save()  # conditional in the if-statement because no per-digest bookkeeping on the installation
+        type(installation).objects.filter(pk=installation.pk).update(
+            quota_exceeded_until=installation.quota_exceeded_until,
+            quota_exceeded_reason=installation.quota_exceeded_reason,
+            next_quota_check=installation.next_quota_check,
+        )
 
         if hook := get_settings().INSTALLATION_QUOTA_CHECK_HOOK:
             callback = import_string(hook)

@@ -1,5 +1,6 @@
 from datetime import timedelta, timezone as dt_timezone
 
+from django.db import IntegrityError
 from django.db.models import F
 
 from bugsink.utils import assert_
@@ -28,20 +29,26 @@ def _increment(model, remove_stale_on_create=False, update_kwargs=None, **kwargs
         # the return-value of update() is the number of rows updated, if it's > 0, we're done here.
         return
 
-    # otherwise, create a new record with count=1. No need for try/except here b/c we have single-writer architecture
-    model.objects.create(**kwargs, count=1, **update_kwargs)
+    try:
+        model.objects.create(**kwargs, count=1, **update_kwargs)
+    except IntegrityError:
+        model.objects.filter(**kwargs).update(count=F("count") + 1, **update_kwargs)
+        return
 
     if remove_stale_on_create:
         _remove_stale_event_count_buckets(kwargs["bucket"])
 
 
-def record_event_counts(project, issue, digested_at, digest_order):
+def record_installation_event_count(digested_at):
     assert_(digested_at.tzinfo == dt_timezone.utc)
-
     bucket = hour_bucket(digested_at)
-
     # when a new Installation-wide bucket is created (hourly threshold is crossed), we also remove stale buckets
     _increment(InstallationEventCountsPerHour, remove_stale_on_create=True, bucket=bucket)
+
+
+def record_project_event_counts(project, issue, digested_at, digest_order):
+    assert_(digested_at.tzinfo == dt_timezone.utc)
+    bucket = hour_bucket(digested_at)
     _increment(ProjectEventCountsPerHour, project=project, bucket=bucket)
     _increment(
         IssueEventCountsPerHour,
@@ -50,3 +57,8 @@ def record_event_counts(project, issue, digested_at, digest_order):
         issue=issue,
         bucket=bucket,
     )
+
+
+def record_event_counts(project, issue, digested_at, digest_order):
+    record_installation_event_count(digested_at)
+    record_project_event_counts(project, issue, digested_at, digest_order)

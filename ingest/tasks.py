@@ -1,6 +1,8 @@
+import contextlib
 import os
 import logging
 import json
+import uuid
 from datetime import datetime, timezone
 
 from django.core.exceptions import ValidationError
@@ -17,9 +19,10 @@ from sentry.minidump import MINIDUMP_PROCESSING_ERROR, merge_minidump_event
 from issues.models import Issue, IssueStateManager, TurningPoint, TurningPointKind
 from issues.regressions import issue_is_regression
 from issues.utils import get_type_and_value_for_data, get_denormalized_fields_for_data
-from events.models import Event
+from events.models import Event, write_to_storage
 from events.retention import evict_for_max_events, should_evict, EvictionCounts
-from events.usage import record_event_counts
+from events.storage_registry import get_write_storage
+from events.usage import record_installation_event_count, record_project_event_counts
 from releases.models import create_release_if_needed
 from alerts.tasks import send_new_issue_alert, send_regression_alert
 from compat.timestamp import format_timestamp, parse_timestamp
@@ -133,8 +136,48 @@ def digest(event_id, event_metadata):
             raise Exception(errors)
 
 
-@immediate_atomic()
 def digest_event_atomically(event_metadata, event_data, digested_at=None):
+    denormalized_fields = get_denormalized_fields_for_data(event_data)
+    calculated_type, calculated_value = get_type_and_value_for_data(event_data)
+    denormalized_fields["calculated_type"] = calculated_type
+    denormalized_fields["calculated_value"] = calculated_value
+
+    write_storage = get_write_storage()
+    prewritten_event_id = None
+    if write_storage is not None:
+        prewritten_event_id = uuid.uuid4()
+        write_to_storage(prewritten_event_id, event_data)
+
+    persisted_at = None
+    try:
+        with immediate_atomic(lock_project_id=event_metadata["project_id"]):
+            persisted_at = _digest_event_in_tx(
+                event_metadata,
+                event_data,
+                denormalized_fields,
+                calculated_type,
+                calculated_value,
+                digested_at=digested_at,
+                prewritten_event_id=prewritten_event_id,
+            )
+    finally:
+        if prewritten_event_id is not None and persisted_at is None:
+            with contextlib.suppress(FileNotFoundError):
+                write_storage.delete(prewritten_event_id)
+
+    if persisted_at is not None:
+        record_installation_event_count(persisted_at)
+
+
+def _digest_event_in_tx(
+    event_metadata,
+    event_data,
+    denormalized_fields,
+    calculated_type,
+    calculated_value,
+    digested_at=None,
+    prewritten_event_id=None,
+):
     # ingested_at is passed from the point-of-ingestion; digested_at is determined here. Because this happens inside
     # `immediate_atomic`, we know digestions are serialized, and assuming non-decreasing server clocks, not decrea-
     # sing. (no so for ingestion times: clock-watching happens outside the snappe transaction, and threading in the
@@ -156,27 +199,17 @@ def digest_event_atomically(event_metadata, event_data, digested_at=None):
     except Project.DoesNotExist:
         # we may get here if the project was deleted after the event was ingested, but before it was digested
         # (covers both "deletion in progress (is_deleted=True)" and "fully deleted").
-        return
+        return None
 
     # Recheck inside the transaction: retention may have changed since the task's early check.
     if handle_zero_retention(project):
-        return
+        return None
 
     installation = Installation.objects.get()
     if (not count_installation_periods_and_act_on_it(installation, digested_at)
             or not count_project_periods_and_act_on_it(project, digested_at)):
 
-        return  # if over-quota: just return (any cleanup is done calling-side)
-
-    # I resisted the temptation to put `get_denormalized_fields_for_data` in an if-statement: you basically "always"
-    # need this info... except when duplicate event-ids are sent. But the latter is the exception, and putting this
-    # in an if-statement would require more rework (and possibly extra queries) than it's worth.
-    denormalized_fields = get_denormalized_fields_for_data(event_data)
-
-    # the 3 lines below are suggestive of a further inlining of the get_type_and_value_for_data function
-    calculated_type, calculated_value = get_type_and_value_for_data(event_data)
-    denormalized_fields["calculated_type"] = calculated_type
-    denormalized_fields["calculated_value"] = calculated_value
+        return None  # if over-quota: just return (any cleanup is done calling-side)
 
     grouping_path, path_context = get_grouping_path_for_event(project, event_data, digested_at)
 
@@ -258,6 +291,8 @@ def digest_event_atomically(event_metadata, event_data, digested_at=None):
         grouping,
         event_data,
         denormalized_fields,
+        event_pk=prewritten_event_id,
+        prewritten_to_storage=prewritten_event_id is not None,
     )
     if not event_created:
         # This is a weird case that can happen when a client sends the same event_id with data different enough to
@@ -272,7 +307,7 @@ def digest_event_atomically(event_metadata, event_data, digested_at=None):
         # albeit with considerable wasted work in that scenario).
         raise ValidationError("Event already exists", code="event_already_exists")
 
-    record_event_counts(project, issue, digested_at, event.digest_order)
+    record_project_event_counts(project, issue, digested_at, event.digest_order)
 
     release, _ = create_release_if_needed(project, event.release, event.ingested_at, issue)
 
@@ -334,3 +369,5 @@ def digest_event_atomically(event_metadata, event_data, digested_at=None):
     # intentionally at the end: possible future optimization is to push this out of the transaction (or even use
     # a separate DB for this)
     digest_tags(event_data, event, issue)
+
+    return digested_at

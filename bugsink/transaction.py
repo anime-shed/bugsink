@@ -180,6 +180,10 @@ class ImmediateAtomic(SuperDurableAtomic):
     # enter/exit semantics with monkey-patching. auto-ignoring for non-sqlite happens because other backends do not
     # have the patched method; get_connection is thread_local, so monkey-patching is thread-safe.
 
+    def __init__(self, using, savepoint, durable, lock_project_id=None):
+        super().__init__(using, savepoint, durable)
+        self.lock_project_id = lock_project_id
+
     def __enter__(self):
         connection = django_db_transaction.get_connection(self.using)
 
@@ -198,17 +202,22 @@ class ImmediateAtomic(SuperDurableAtomic):
             raise
 
         if connection.vendor != 'sqlite':
-            # we just do a "select the first row" query on the ContentType table to make sure we have a global write
-            # lock (for sqlite, this is not necessary, because BEGIN IMMEDIATE already does that). (We prefer
-            # ContentType over User because of the whole users.get_user_model() thing.) `.first()` is needed to make the
-            # qs actually evaluate (become non-lazy).
-            #
-            # Note: for a moment I considered pushing the select_for_update closer to the location where it matters
-            # most, i.e. ingest, and also to tie it more closely to e.g. the project at hand. As it stands, I actually
-            # like very much that we stick closely to the sqlite model for the mysql case, but we can always take this
-            # road later.
-            from django.contrib.contenttypes.models import ContentType
-            ContentType.objects.using(self.using).select_for_update().order_by("pk").first()
+            if self.lock_project_id is not None:
+                from projects.models import Project
+                Project.objects.using(self.using).select_for_update().filter(
+                    pk=self.lock_project_id).only("pk").first()
+            else:
+                # we just do a "select the first row" query on the ContentType table to make sure we have a global write
+                # lock (for sqlite, this is not necessary, because BEGIN IMMEDIATE already does that). (We prefer
+                # ContentType over User because of the whole users.get_user_model() thing.) `.first()` is needed to make
+                # the qs actually evaluate (become non-lazy).
+                #
+                # Note: for a moment I considered pushing the select_for_update closer to the location where it matters
+                # most, i.e. ingest, and also to tie it more closely to e.g. the project at hand. As it stands, I
+                # actually like very much that we stick closely to the sqlite model for the mysql case, but we can
+                # always take this road later.
+                from django.contrib.contenttypes.models import ContentType
+                ContentType.objects.using(self.using).select_for_update().order_by("pk").first()
 
         self.t0 = time.time()
 
@@ -228,7 +237,7 @@ class ImmediateAtomic(SuperDurableAtomic):
 
 
 @contextmanager
-def immediate_atomic(using=None, savepoint=True, only_if_needed=False):
+def immediate_atomic(using=None, savepoint=True, only_if_needed=False, lock_project_id=None):
     # this is the Django 4.2 db.transaction.atomic, but using ImmediateAtomic, and with durable=True by default
     # only_if_needed is useful if you want to wrap some code in an as tight-as-possible transaction to avoid hogging the
     # global write lock, while not worrying about whether the code is already in a transaction or not.
@@ -250,9 +259,10 @@ def immediate_atomic(using=None, savepoint=True, only_if_needed=False):
         return
 
     if callable(using):
-        immediate_atomic = ImmediateAtomic(DEFAULT_DB_ALIAS, savepoint, durable)(using)
+        immediate_atomic = ImmediateAtomic(
+            DEFAULT_DB_ALIAS, savepoint, durable, lock_project_id=lock_project_id)(using)
     else:
-        immediate_atomic = ImmediateAtomic(using, savepoint, durable)
+        immediate_atomic = ImmediateAtomic(using, savepoint, durable, lock_project_id=lock_project_id)
 
     # Django runs commit hooks while exiting Atomic. Run them after transaction cleanup and semaphore release instead.
     with defer_commit_hooks(using):
@@ -295,3 +305,7 @@ def inc_stat(using, stat, took):
 
 def get_stat(stat):
     return getattr(local_storage, "stats", {}).get(stat, 0)
+
+
+def reset_stats():
+    local_storage.stats = {}

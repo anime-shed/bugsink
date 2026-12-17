@@ -208,7 +208,7 @@ class Event(models.Model):
 
     @classmethod
     def from_ingested(cls, event_metadata, digested_at, digest_order, project_digest_order, stored_event_count, issue,
-                      grouping, parsed_data, denormalized_fields):
+                      grouping, parsed_data, denormalized_fields, event_pk=None, prewritten_to_storage=False):
 
         # 'from_ingested' may be a bit of a misnomer... the full 'from_ingested' is done in 'digest_event_atomically'.
         # below at least puts the parsed_data in the right place, and does some of the basic object set up (FKs to other
@@ -221,6 +221,7 @@ class Event(models.Model):
         # A note on truncation (max_length): the fields we truncate here are directly from the SDK, so they "should have
         # been" truncated already. But we err on the side of caution: this is the kind of SDK error that we can, and
         # just want to, paper over (it's not worth dropping the event for).
+        extra_kwargs = {"id": event_pk} if event_pk is not None else {}
         try:
             event = cls.objects.create(
                 event_id=event_metadata["event_id"],  # the metadata is the envelope's event_id, which takes precedence
@@ -257,11 +258,12 @@ class Event(models.Model):
                 project_digest_order=project_digest_order,
                 irrelevance_for_retention=irrelevance_for_retention,
 
+                **extra_kwargs,
                 **denormalized_fields,
             )
             created = True
 
-            if write_storage is not None:
+            if write_storage is not None and not prewritten_to_storage:
                 write_to_storage(event.id, parsed_data)
 
             return event, created

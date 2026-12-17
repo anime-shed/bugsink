@@ -238,32 +238,54 @@ def _store_tags(event, issue, tags):
     # there is some principled point here that there is always a single value of mostly_unique per key, but this point
     # is not formalized in our datbase schema; it "just happens to work correctly" (at least as long as we don't change
     # the list of mostly unique keys, at which point we'll have to do a datamigration).
-    tag_key_objects = [
-        TagKey(project_id=event.project_id, key=key, mostly_unique=is_mostly_unique(key)) for key in tags.keys()
-    ]
-    TagKey.objects.bulk_create(
-        tag_key_objects, update_conflicts=True, unique_fields=_uf(['project', 'key']), update_fields=['mostly_unique'])
-
     if connection.vendor == "mysql":
-        # In mysql, bulk_create does not actually set pk on the created objects, so we need to re-query.
-        # 'project_id': in the selection-queries below the non-necessity of the project_id is mentioned a number of
-        # times, but that's precisly _because_ we encode the link to project in TagKay. i.e. here it is needed.
-        tag_key_objects = TagKey.objects.filter(project_id=event.project_id, key__in=tags.keys())
+        existing_keys = {
+            k.key.lower(): k for k in TagKey.objects.filter(project_id=event.project_id, key__in=tags.keys())
+        }
+        missing_keys = [
+            TagKey(project_id=event.project_id, key=key, mostly_unique=is_mostly_unique(key))
+            for key in tags.keys()
+            if key.lower() not in existing_keys
+        ]
+        if missing_keys:
+            TagKey.objects.bulk_create(missing_keys, ignore_conflicts=True)
+            existing_keys = {
+                k.key.lower(): k for k in TagKey.objects.filter(project_id=event.project_id, key__in=tags.keys())
+            }
+        tag_key_objects = list(existing_keys.values())
 
-    tag_value_objects = [
-        TagValue(project_id=event.project_id, key=key_obj, value=tags[key_obj.key]) for key_obj in tag_key_objects
-    ]
+        tags_by_lower = {k.lower(): v for k, v in tags.items()}
+        value_filter = _or_join(
+            [Q(key=key_obj, value=tags_by_lower[key_obj.key.lower()]) for key_obj in tag_key_objects]
+        )
+        existing_values = {(v.key_id, v.value.lower()): v for v in TagValue.objects.filter(value_filter)}
+        missing_values = [
+            TagValue(project_id=event.project_id, key=key_obj, value=tags_by_lower[key_obj.key.lower()])
+            for key_obj in tag_key_objects
+            if (key_obj.id, tags_by_lower[key_obj.key.lower()].lower()) not in existing_values
+        ]
+        if missing_values:
+            TagValue.objects.bulk_create(missing_values, ignore_conflicts=True)
+            existing_values = {(v.key_id, v.value.lower()): v for v in TagValue.objects.filter(value_filter)}
+        tag_value_objects = list(existing_values.values())
+    else:
+        tag_key_objects = [
+            TagKey(project_id=event.project_id, key=key, mostly_unique=is_mostly_unique(key)) for key in tags.keys()
+        ]
+        TagKey.objects.bulk_create(
+            tag_key_objects,
+            update_conflicts=True,
+            unique_fields=_uf(['project', 'key']),
+            update_fields=['mostly_unique'],
+        )
 
-    # 'project' is not part of the unique constraint, which means it goes into update_fields.
-    TagValue.objects.bulk_create(
-        tag_value_objects, update_conflicts=True, unique_fields=_uf(['key', 'value']), update_fields=['project'])
+        tag_value_objects = [
+            TagValue(project_id=event.project_id, key=key_obj, value=tags[key_obj.key]) for key_obj in tag_key_objects
+        ]
 
-    if connection.vendor == "mysql":
-        # In mysql, bulk_create does not actually set pk on the created objects, so we need to re-query.
-        # Select-back what we just created (or was already there);
-        # 'project_id' is not needed here, because it's already implied by key_obj.
-        tag_value_objects = TagValue.objects.filter(_or_join([
-            Q(key=key_obj, value=tags[key_obj.key]) for key_obj in tag_key_objects]))
+        # 'project' is not part of the unique constraint, which means it goes into update_fields.
+        TagValue.objects.bulk_create(
+            tag_value_objects, update_conflicts=True, unique_fields=_uf(['key', 'value']), update_fields=['project'])
 
     EventTag.objects.bulk_create([
         EventTag(

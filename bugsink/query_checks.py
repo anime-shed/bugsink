@@ -25,6 +25,15 @@ IMMEDIATE_ATOMIC_LOCK_SQL = (
     'SELECT "django_content_type"."id", "django_content_type"."app_label", "django_content_type"."model" '
     'FROM "django_content_type" ORDER BY "django_content_type"."id" ASC LIMIT 1 FOR UPDATE'
 )
+IMMEDIATE_ATOMIC_PROJECT_LOCK_PREFIX = 'SELECT "projects_project"."id" FROM "projects_project" WHERE '
+
+
+def _is_immediate_atomic_lock_sql(sql):
+    normalized = sql.replace('`', '"')
+    return (
+        normalized == IMMEDIATE_ATOMIC_LOCK_SQL
+        or (normalized.startswith(IMMEDIATE_ATOMIC_PROJECT_LOCK_PREFIX) and normalized.endswith(" FOR UPDATE"))
+    )
 
 
 def application_call_path():
@@ -57,7 +66,7 @@ class QueryLocations:
     def __call__(self, execute, sql, params, many, context):
         result = execute(sql, params, many, context)
         if _active_counter.get() is self and not _ignored.get() and sql.lstrip().upper().startswith("SELECT"):
-            if sql.replace('`', '"') == IMMEDIATE_ATOMIC_LOCK_SQL:
+            if _is_immediate_atomic_lock_sql(sql):
                 return result
             path = application_call_path()
             if path:

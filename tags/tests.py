@@ -103,8 +103,8 @@ class StoreTagsTestCase(TransactionTestCase):
         self.project = Project.objects.create(name="Test Project")
         self.issue, _ = get_or_create_issue(self.project)
         self.event = create_event(self.project, issue=self.issue)
-        # correct for mysql's inability to shave 2 queries off
-        self.correct_for_mysql = 2 if 'mysql' in settings.DATABASES['default']['ENGINE'] else 0
+        # correct for mysql's extra SELECTs before/after bulk_create on cold tags
+        self.correct_for_mysql = 4 if 'mysql' in settings.DATABASES['default']['ENGINE'] else 0
 
     def test_store_0_tags(self):
         with self.assertNumQueries(0):
